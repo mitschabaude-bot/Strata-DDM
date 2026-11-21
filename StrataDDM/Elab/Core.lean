@@ -2058,6 +2058,7 @@ partial def elabCommand (leanEnv : Lean.Environment) : DeclM (Option Tree) := do
           (←get).pos
           (←read).stopPos
           q`Init.Command
+          (memoCategories := some (←get).memoCategories)
   if leanParserState.hasError then
     for (pos, stk, err) in leanParserState.allErrors do
       logErrorMessage <| Lean.mkErrorMessage inputContext pos stk err
