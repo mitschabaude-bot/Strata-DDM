@@ -137,6 +137,13 @@ def elabIdent (stx : Syntax) : String :=
 -----------------------------------------------------------------------
 -- Expression elaboration
 
+/-- The dotted name that `stx` spells when it is a name or a chain of projections from one. -/
+private partial def projChainName? (stx : Syntax) : Option String :=
+  match stx.getKind with
+  | `Init.exprIdent => some (elabIdent stx[0])
+  | `Init.exprProj => (projChainName? stx[0]).map (s!"{·}.{elabIdent stx[2]}")
+  | _ => none
+
 structure ElabContext where
   dialects : DialectMap
   openDialectSet : Std.HashSet DialectName
@@ -1219,7 +1226,9 @@ def resolveFieldProjection (dialects : DialectMap) (tctx : TypingContext) (e : E
       | throw (.unknownField tp)
     let .type params _ := gctx.kindOf! d
       | throw (.notDatatype tp)
-    let σ : Std.HashMap String TypeExpr := .ofList (params.zip targs.toList)
+    -- `targs` lists the type arguments last first, as `flattenTypeApp` collects them, while
+    -- `params` is in declaration order.
+    let σ : Std.HashMap String TypeExpr := .ofList (params.zip targs.toList.reverse)
     let fieldType := FieldProjection.substTVars (σ[·]?) p.fieldType
     return (.app ann (.fvar fieldAnn p.accessor) (.expr e), fieldType)
   | .tvar _ "" => throw .unknownType
@@ -1826,7 +1835,7 @@ partial def catElaborator (c : SyntaxCat) : TypingContext → Syntax → ElabM T
   match c.name with
   | q`Init.Expr =>
     elabExpr
-  | q`Init.Ident =>
+  | q`Init.Ident | q`Init.ProjFieldName =>
     fun tctx stx => do
       let some loc := mkSourceRange? stx
         | panic! "ident missing source location"
@@ -1978,6 +1987,32 @@ partial def elabExpr (tctx : TypingContext) (stx : Syntax) : ElabM Tree := do
           return default
       let info : ExprInfo := { toElabInfo := einfo, expr := .fvar loc idx }
       return .node (.ofExprInfo info) #[]
+  | `Init.exprProj => do
+    let some loc := mkSourceRange? stx
+      | panic! "exprProj missing source location"
+    let some fieldLoc := mkSourceRange? stx[2]
+      | panic! "exprProj field missing source location"
+    let field := elabIdent stx[2]
+    if let some x := projChainName? stx[0] then
+      let name := s!"{x}.{field}"
+      let text := String.Pos.Raw.extract (←read).inputContext.inputString loc.start loc.stop
+      if text == name && (tctx.lookupVar name).isSome then
+        logError loc <| s!"{name} is ambiguous, as it is also a name in scope; "
+          ++ s!"write |{name}| for the name or ({x}).{field} for the projection"
+        return default
+    let (eTree, true) ← runChecked <| elabExpr tctx stx[0]
+      | return default
+    let .ofExprInfo eInfo := eTree.info
+      | return default
+    match resolveFieldProjection (←read).dialects tctx eInfo.expr field loc fieldLoc with
+    | .ok (e, _) =>
+      let info : ExprInfo := { loc, inputCtx := tctx, expr := e }
+      return .node (.ofExprInfo info) #[eTree]
+    | .error err =>
+      let ictx := (←read).inputContext
+      let exprText := String.Pos.Raw.extract ictx.inputString eInfo.loc.start eInfo.loc.stop
+      logErrorMF fieldLoc (err.format tctx exprText field) (globalContext? := some tctx.globalContext)
+      return default
   | `Init.exprApp => do
     let some loc := mkSourceRange? stx
       | panic! "exprApp missing source location"
@@ -2094,6 +2129,7 @@ partial def elabCommand (leanEnv : Lean.Environment) : DeclM (Option Tree) := do
           (←read).stopPos
           q`Init.Command
           (memoCategories := some (←get).memoCategories)
+          (lexOptions := (←read).lexOptions)
   if leanParserState.hasError then
     for (pos, stk, err) in leanParserState.allErrors do
       logErrorMessage <| Lean.mkErrorMessage inputContext pos stk err
