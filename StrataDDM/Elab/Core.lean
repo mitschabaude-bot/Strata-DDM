@@ -516,7 +516,8 @@ partial def unifyTypes
       -- left as `none`. This is safe because setting a type parameter slot to a
       -- tvar acts as a placeholder, not a constraint: checkExpressionType treats
       -- tvars as matching any type, so a later argument with a concrete type will
-      -- pass the compatibility check and the concrete type will take precedence.
+      -- pass the compatibility check. The slot keeps the tvar; the first binding
+      -- of a slot is never replaced.
       let res ← unifyTypes isTypeP argLevel0 ea tctx exprSyntax inferredType args
       unifyTypes isTypeP argLevel0 er tctx exprSyntax inferredType res
     | .arrow _ ia ir =>
@@ -1074,33 +1075,67 @@ private partial def hasTVar : TypeExpr → Bool
   | .tvar .. => true
 
 /--
+Whether `a` and `b` are the same type up to aliases and annotations.
+Placeholders agree with any type, and, as in `checkExpressionType`, other type
+variables agree with any type except a type variable of a different name.
+-/
+private partial def sameType (tctx : TypingContext) (a b : TypeExpr) : Bool :=
+  let sameArgs (as bs : Array TypeExpr) :=
+    as.size == bs.size && (as.zip bs).all fun (a, b) => sameType tctx a b
+  match tctx.hnf a, tctx.hnf b with
+  | .tvar _ "", _ | _, .tvar _ "" => true
+  | .tvar _ m, .tvar _ n => m == n
+  | .tvar .., _ | _, .tvar .. => true
+  | .bvar _ i, .bvar _ j => i == j
+  | .ident _ i as, .ident _ j bs => i == j && sameArgs as bs
+  | .fvar _ i as, .fvar _ j bs => i == j && sameArgs as bs
+  | .arrow _ a r, .arrow _ b q => sameType tctx a b && sameType tctx r q
+  | _, _ => false
+
+/--
 Extends `σ` so that `pat` instantiated by `σ` matches `actual`. `var? t`
-returns the substitution key if `t` is a pattern variable. Existing bindings
-are kept, and placeholders in `actual` bind nothing.
+returns the substitution key if `t` is a pattern variable. Type variables,
+including placeholders, in `actual` bind nothing, and other type variables in
+`pat` match anything.
+Returns `none` if `actual` does not have the shape of `pat`, or if a
+variable already bound in `σ` would be bound to a different type.
+Only conflicting concrete instantiations are rejected: if the bound type and
+`actual` agree because one contains a type variable, the first binding is
+kept, as in `unifyTypes`, so the result can depend on argument order.
 -/
 private partial def matchType {κ} [BEq κ] [Hashable κ]
     (tctx : TypingContext) (var? : TypeExpr → Option κ)
-    (pat actual : TypeExpr) (σ : Std.HashMap κ TypeExpr) : Std.HashMap κ TypeExpr :=
-  if isPlaceholder actual then σ else
+    (pat actual : TypeExpr) (σ : Std.HashMap κ TypeExpr) : Option (Std.HashMap κ TypeExpr) :=
+  if let .tvar .. := tctx.hnf actual then some σ else
   match var? pat with
-  | some k => σ.insertIfNew k actual
+  | some k =>
+    match σ[k]? with
+    | some t => if sameType tctx t actual then some σ else none
+    | none => some (σ.insert k actual)
   | none =>
     let matchArgs (ps as : Array TypeExpr) :=
       if ps.size = as.size then
-        (ps.zip as).foldl (init := σ) fun σ (p, a) => matchType tctx var? p a σ
-      else σ
+        (ps.zip as).foldlM (init := σ) fun σ (p, a) => matchType tctx var? p a σ
+      else none
     match headExpandTypeAlias tctx.globalContext pat, tctx.hnf actual with
-    | .ident _ i ps, .ident _ j as => if i == j then matchArgs ps as else σ
-    | .fvar _ i ps, .fvar _ j as => if i == j then matchArgs ps as else σ
+    | .ident _ i ps, .ident _ j as => if i == j then matchArgs ps as else none
+    | .fvar _ i ps, .fvar _ j as => if i == j then matchArgs ps as else none
     | .arrow _ pa pr, .arrow _ aa ar =>
-      matchType tctx var? pr ar (matchType tctx var? pa aa σ)
-    | _, _ => σ
+      matchType tctx var? pa aa σ >>= matchType tctx var? pr ar
+    | .tvar .., _ => some σ
+    | _, _ => none
 
 /--
 Computes the type of `e` in `tctx` without relying on the types recorded
-during elaboration, so it also works when type checking is off. Type
-parameters of global and dialect functions are instantiated by matching the
-types of the arguments.
+during elaboration, so it also works when type checking is off.
+
+It covers bound variables, global variables and dialect functions, each
+applied to any number of arguments; other heads give `none`. Type parameters
+are taken from explicit type arguments and by matching the types of the
+arguments, and `none` is returned if an argument's type does not have the
+shape its parameter type requires or two of these instantiate a parameter
+differently. With `typecheck on`, a type it returns must agree with the one
+`inferType` gives for `e`.
 -/
 partial def synthType (dialects : DialectMap) (tctx : TypingContext) (e : Expr) :
     Option TypeExpr :=
@@ -1125,12 +1160,12 @@ partial def synthType (dialects : DialectMap) (tctx : TypingContext) (e : Expr) 
     let rec go (tp : TypeExpr) (i : Nat) (σ : Std.HashMap String TypeExpr) : Option TypeExpr :=
       if h : i < args.size then
         match headExpandTypeAlias gctx tp with
-        | .arrow _ a r =>
-          let σ :=
-            if !hasTVar a then σ else
+        | .arrow _ a r => do
+          let σ ←
+            if !hasTVar a then some σ else
             match argType args[i] with
             | some t => matchType tctx (fun | .tvar _ n => some n | _ => none) a t σ
-            | none => σ
+            | none => some σ
           go r (i + 1) σ
         | _ => none
       else
@@ -1155,7 +1190,7 @@ partial def synthType (dialects : DialectMap) (tctx : TypingContext) (e : Expr) 
       let var? : TypeExpr → Option Nat
         | .bvar _ j => if j < lvl then some (lvl - j - 1) else none
         | _ => none
-      slots := matchType tctx var? pat t slots
+      slots ← matchType tctx var? pat t slots
     let .ok res := expandMacros dialects decl.result fun i => if i < n then args[n - i - 1]? else none
       | none
     let res := Id.run <| res.instTypeM fun ann i =>
