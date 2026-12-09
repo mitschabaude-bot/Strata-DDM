@@ -854,19 +854,55 @@ def memoName (cat : QualifiedIdent) : Name :=
 The parser of category `cat`, from the tables in `parserExt`.
 
 It goes through Lean's memo table (`withCacheFn`) only when `cat` is in
-`memoCategoriesExt` (or the extension is `none`), and the elaborator puts there every
-category of the open dialects except those with at most one argument slot, which must be
-fixed (`DeclParser.slotCategories`, `DeclState.memoCategories`).
-The set holds the names that `withCacheFn` uses (`Dialect.Category`), whose hashes are
+`memoCategoriesExt` (or the extension is `none`).
+
+**Which categories skip the memo table.** The table pays when two parse paths reach a
+category at the same position, as the alternatives of an ambiguous op do: the second path
+reuses the first one's parse. A category gains nothing from it when every path that reaches
+it passes through one enclosing parse that is memoized itself: the enclosing parse runs once
+per position, so the inner one does too, and its entries would be written but never read.
+The elaborator finds such categories from the grammar alone (`DeclState.memoCategories`):
+over the open dialects, at most one argument slot reads the category, and that slot is
+fixed (`DeclParser.slotCategories`): its op is leading, only literal tokens come before
+it, and it is not a list. Then the category starts only right after those tokens, so it is
+parsed at a position again only when its op is parsed again at the same start; that op
+builds a category that is memoized or, in turn, has one fixed slot, and so on up to a
+memoized category, or to a category that no slot reads (such as `Init.Command`), which is
+parsed once per start. Every other category is memoized.
+
+**An example**, an excerpt of the dialect `ParseGrowth` of
+`StrataDDMTest/ParseGrowth.lean`, whose checks pin the three decisions below:
+```
+category E;
+op atom () : E => "a";
+op h1 (x : E) : E => "h " x;
+op h2 (x : E) : E => "h " x;
+category W;
+op wrap (x : E) : W => "(" x ")";
+op w (x : W) : E => "w " x;
+category Suf;
+op suf (x : E) : Suf => "::" x;
+op g (x : E, s : Option Suf) : E => "g " x s;
+```
+- `W` skips the table. One slot reads it, the `x` of `w`, right after the literal `"w "`;
+  so a `W` starts only right after a `w`. In `h w (h w (a))`, the ops `h1` and `h2` both
+  parse the `E` that starts at the first `w`: the first of them reaches `W` at the first
+  `(`, and the second finds that `E` in the memo table and never reaches `W`. So a memo
+  entry for that `W` would never be read.
+- `E` is memoized: many slots read it. This is what lets the second parse above stop at
+  the `E`.
+- `Suf` is memoized, though one slot reads it: the slot comes after the argument `x` of
+  `g`, so where a `Suf` starts depends on where that `x` ends, and `g`s that start at
+  different positions can reach a `Suf` at the same one (the dialect `ParseGrowthReach`, in
+  the same file, has a slot of this shape: `C`, after `xs` in `dop`).
+
+The argument holds per memo key, which includes the precedence: a memoized category parsed
+at one position at two precedences parses its skipped categories once per precedence.
+Skipping the table changes how often a category is parsed, not what it returns.
+How many categories skip it depends on the dialect (in Core, mostly the categories of
+operator names, such as `UnaryArithInt`).
+`memoCategoriesExt` holds the names that `withCacheFn` uses (`memoName`), whose hashes are
 stored, so a lookup does not hash the category's strings.
-The memo table pays when two parse paths reach a category at the same position, as the
-alternatives of an ambiguous op do. A category whose one slot is fixed is reached only
-from that slot, at a position that the op's start determines; so it is parsed again only
-when its op is parsed again at the same start, and that op's category is memoized or, in
-turn, has one fixed slot. How many categories are of this kind depends on the dialect (in
-Core, the categories of operator names, such as `UnaryArithInt`), and for them the table
-only costs time and memory. Skipping it changes how often a category is parsed, not
-what it returns.
 -/
 def dynamicParser (cat : QualifiedIdent) : Parser :=
   let cacheName := memoName cat
