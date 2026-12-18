@@ -22,7 +22,7 @@ protected def empty (n : Nat) : OutGraph n where
   edges := .replicate n ∅
 
 protected def addEdge (g : OutGraph n) (f t : Node n) : OutGraph n :=
-  { edges := g.edges.modify ⟨t, by omega⟩ (·.push ⟨f, by omega⟩)
+  { edges := g.edges.modify t.val (·.push ⟨f, by omega⟩)
   }
 
 protected def addEdge! (g : OutGraph n) (f t : Nat) : OutGraph n :=
@@ -49,7 +49,7 @@ private structure TarjanState (n : Nat) where
 deriving Inhabited
 
 private def TarjanState.mergeLowlink (s : TarjanState n) (v : Fin n) (w : Fin n): TarjanState n :=
-  { s with lowlinks := s.lowlinks.modify v (min s.lowlinks[w]) }
+  { s with lowlinks := s.lowlinks.modify v.val (min s.lowlinks[w]) }
 
 private def popTo (v : Fin n) (s : TarjanState n) (comp : Array (Fin n)) : TarjanState n :=
   if p : s.stk.size > 0 then
